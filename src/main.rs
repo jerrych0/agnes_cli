@@ -9,6 +9,10 @@ struct Cli {
     #[arg(short, long, default_value = "api.key")]
     api_key_file: String,
 
+    /// Output in JSON format
+    #[arg(short, long, default_value_t = false)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -54,6 +58,8 @@ enum Commands {
         #[arg(short, long, default_value = "720p")]
         resolution: String,
     },
+    /// Display the changelog
+    Changelog,
 }
 
 #[derive(Serialize)]
@@ -70,17 +76,17 @@ struct ChatRequest {
     max_tokens: u32,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct Choice {
     message: ResponseMessage,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct ResponseMessage {
     content: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct ChatResponse {
     choices: Vec<Choice>,
 }
@@ -93,12 +99,12 @@ struct ImageRequest {
     size: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct ImageResponse {
     data: Vec<ImageData>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct ImageData {
     url: String,
 }
@@ -111,10 +117,22 @@ struct VideoRequest {
     resolution: String,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 struct VideoResponse {
     task_id: String,
     status: String,
+}
+
+#[derive(Serialize, Debug)]
+struct ChangelogEntry {
+    version: String,
+    date: String,
+    changes: Vec<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct Changelog {
+    entries: Vec<ChangelogEntry>,
 }
 
 #[tokio::main]
@@ -162,7 +180,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let chat_response: ChatResponse = response.json().await?;
 
-            if let Some(choice) = chat_response.choices.first() {
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&chat_response)?);
+            } else if let Some(choice) = chat_response.choices.first() {
                 println!("{}", choice.message.content);
             } else {
                 eprintln!("No response content received.");
@@ -192,8 +212,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let image_response: ImageResponse = response.json().await?;
 
-            for (i, data) in image_response.data.iter().enumerate() {
-                println!("Image {}: {}", i + 1, data.url);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&image_response)?);
+            } else {
+                for (i, data) in image_response.data.iter().enumerate() {
+                    println!("Image {}: {}", i + 1, data.url);
+                }
             }
         }
         Commands::Video { prompt, duration, resolution } => {
@@ -220,10 +244,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let video_response: VideoResponse = response.json().await?;
 
-            println!("Video generation task started!");
-            println!("Task ID: {}", video_response.task_id);
-            println!("Status: {}", video_response.status);
-            println!("Please check back later for the result.");
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&video_response)?);
+            } else {
+                println!("Video generation task started!");
+                println!("Task ID: {}", video_response.task_id);
+                println!("Status: {}", video_response.status);
+                println!("Please check back later for the result.");
+            }
+        }
+        Commands::Changelog => {
+            let changelog_content = fs::read_to_string("CHANGELOG.md")
+                .map_err(|e| format!("Failed to read CHANGELOG.md: {}", e))?;
+
+            let mut entries: Vec<ChangelogEntry> = Vec::new();
+            let mut current_version: Option<String> = None;
+            let mut current_date: Option<String> = None;
+            let mut current_changes: Vec<String> = Vec::new();
+
+            for line in changelog_content.lines() {
+                if line.starts_with("## [") && line.contains("] - ") {
+                    // New version entry
+                    if let (Some(version), Some(date)) = (current_version.take(), current_date.take()) {
+                        entries.push(ChangelogEntry {
+                            version,
+                            date,
+                            changes: current_changes.drain(..).collect(),
+                        });
+                    }
+
+                    let parts: Vec<&str> = line.split("] - ").collect();
+                    if parts.len() == 2 {
+                        let version_str = parts[0].trim_start_matches("## [").to_string();
+                        let date_str = parts[1].trim().to_string();
+                        current_version = Some(version_str);
+                        current_date = Some(date_str);
+                    }
+                } else if line.starts_with("- ") && current_version.is_some() {
+                    // Change item for the current version
+                    current_changes.push(line.trim_start_matches("- ").to_string());
+                }
+            }
+
+            // Push the last entry
+            if let (Some(version), Some(date)) = (current_version.take(), current_date.take()) {
+                entries.push(ChangelogEntry {
+                    version,
+                    date,
+                    changes: current_changes.drain(..).collect(),
+                });
+            }
+
+            let changelog = Changelog { entries };
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&changelog)?);
+            } else {
+                // For non-JSON output, print a simple representation
+                for entry in changelog.entries {
+                    println!("Version: {} ({})", entry.version, entry.date);
+                    for change in entry.changes {
+                        println!("  - {}", change);
+                    }
+                    println!();
+                }
+            }
         }
     }
 
